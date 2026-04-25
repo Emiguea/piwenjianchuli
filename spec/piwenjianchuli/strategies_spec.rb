@@ -191,6 +191,181 @@ RSpec.describe Piwenjianchuli::Strategies do
 
       expect(result[:new_name]).to eq("__test_file.txt")
     end
+
+    describe "security: prevents regex injection" do
+      it "handles ']' character safely without breaking regex" do
+        file_info = { path: "/path/to/]]test_file[[.txt", original: "/path/to/]]test_file[[.txt" }
+        result = strategy.apply(file_info, mode: "both", chars: "][")
+
+        expect(result[:new_name]).to eq("test_file.txt")
+      end
+
+      it "handles '^' character safely" do
+        file_info = { path: "/path/to/^^test_file^^.txt", original: "/path/to/^^test_file^^.txt" }
+        result = strategy.apply(file_info, mode: "both", chars: "^")
+
+        expect(result[:new_name]).to eq("test_file.txt")
+      end
+
+      it "handles '-' character safely" do
+        file_info = { path: "/path/to/--test_file--.txt", original: "/path/to/--test_file--.txt" }
+        result = strategy.apply(file_info, mode: "both", chars: "-")
+
+        expect(result[:new_name]).to eq("test_file.txt")
+      end
+
+      it "handles regex special characters safely" do
+        special_chars = ".*+?()[]{}\\^$|-"
+        file_info = { path: "/path/to/#{special_chars}test#{special_chars}.txt", original: "/path/to/#{special_chars}test#{special_chars}.txt" }
+        result = strategy.apply(file_info, mode: "both", chars: special_chars)
+
+        expect(result[:new_name]).to eq("test.txt")
+      end
+
+      it "handles mixed special characters" do
+        file_info = { path: "/path/to/[]^$-test_file-[$^][.txt", original: "/path/to/[]^$-test_file-[$^][.txt" }
+        result = strategy.apply(file_info, mode: "both", chars: "[]^$-")
+
+        expect(result[:new_name]).to eq("test_file.txt")
+      end
+    end
+  end
+
+  describe Piwenjianchuli::Strategies::StrategyChain do
+    let(:trim_strategy) { Piwenjianchuli::Strategies::Trim.new }
+    let(:case_strategy) { Piwenjianchuli::Strategies::CaseConversion.new }
+    let(:regex_strategy) { Piwenjianchuli::Strategies::RegexReplace.new }
+
+    describe "security: prevents state pollution" do
+      it "does not modify original file_info hash" do
+        original_info = {
+          path: "/path/to/  TEST_FILE  .txt",
+          original: "/path/to/  TEST_FILE  .txt"
+        }
+        original_dup = original_info.dup
+
+        chain = described_class.new([trim_strategy, case_strategy])
+        chain.apply(original_info, mode: "lower", chars: " ")
+
+        expect(original_info).to eq(original_dup)
+      end
+
+      it "does not modify nested hash structures in original" do
+        nested_hash = { nested: { key: "value" } }
+        original_info = {
+          path: "/path/to/test.txt",
+          original: "/path/to/test.txt",
+          metadata: nested_hash
+        }
+
+        chain = described_class.new([regex_strategy])
+        chain.apply(original_info, pattern: "test", replacement: "hello")
+
+        expect(original_info[:metadata][:nested][:key]).to eq("value")
+      end
+    end
+
+    describe "data structure consistency" do
+      it "returns consistent hash structure with :path and :original keys" do
+        file_info = {
+          path: "/path/to/  TEST_FILE  .txt",
+          original: "/path/to/  TEST_FILE  .txt",
+          extra_key: "should_not_appear"
+        }
+
+        chain = described_class.new([trim_strategy, case_strategy])
+        result = chain.apply(file_info, mode: "lower", chars: " ")
+
+        expect(result.keys).to contain_exactly(:path, :original)
+        expect(result[:path]).to include("test_file.txt")
+        expect(result[:original]).to eq("/path/to/  TEST_FILE  .txt")
+      end
+
+      it "preserves original path through multiple transformations" do
+        original_path = "/path/to/__TEST_FILE__.txt"
+        file_info = {
+          path: original_path,
+          original: original_path
+        }
+
+        chain = described_class.new([
+          trim_strategy,
+          case_strategy,
+          regex_strategy
+        ])
+
+        result = chain.apply(
+          file_info,
+          mode: "lower",
+          chars: "_",
+          pattern: "test",
+          replacement: "hello"
+        )
+
+        expect(result[:original]).to eq(original_path)
+        expect(result[:path]).to include("hello_file.txt")
+      end
+
+      it "handles empty strategy list" do
+        file_info = {
+          path: "/path/to/test.txt",
+          original: "/path/to/test.txt"
+        }
+
+        chain = described_class.new([])
+        result = chain.apply(file_info)
+
+        expect(result[:path]).to eq(file_info[:path])
+        expect(result[:original]).to eq(file_info[:original])
+      end
+    end
+
+    describe "strategy chaining" do
+      it "applies strategies in order" do
+        file_info = {
+          path: "/path/to/  __TEST_FILE__  .txt",
+          original: "/path/to/  __TEST_FILE__  .txt"
+        }
+
+        chain = described_class.new([
+          trim_strategy,
+          case_strategy
+        ])
+
+        result = chain.apply(
+          file_info,
+          mode: "lower",
+          chars: " _"
+        )
+
+        expect(result[:path]).to include("test_file.txt")
+      end
+
+      it "supports adding strategies after initialization" do
+        file_info = {
+          path: "/path/to/__TEST_FILE__.txt",
+          original: "/path/to/__TEST_FILE__.txt"
+        }
+
+        chain = described_class.new([trim_strategy])
+        chain.add(case_strategy)
+
+        result = chain.apply(
+          file_info,
+          mode: "lower",
+          chars: "_"
+        )
+
+        expect(result[:path]).to include("test_file.txt")
+      end
+
+      it "freezes strategies to prevent external modification" do
+        strategies = [trim_strategy]
+        chain = described_class.new(strategies)
+
+        expect { strategies << case_strategy }.not_to change { chain.apply(test_file_info) }
+      end
+    end
   end
 
   describe Piwenjianchuli::Strategies::ReplaceText do

@@ -194,18 +194,47 @@ module Piwenjianchuli
       private
 
       def trim_string(string, mode, chars)
-        char_class = Regexp.escape(chars)
+        char_array = chars.chars.uniq
+        return string if char_array.empty?
+
+        trimmed = string.dup
 
         case mode
         when "both"
-          string.gsub(/^[#{char_class}]+|[#{char_class}]+$/, "")
+          trimmed = trim_leading_chars(trimmed, char_array)
+          trimmed = trim_trailing_chars(trimmed, char_array)
         when "leading"
-          string.gsub(/^[#{char_class}]+/, "")
+          trimmed = trim_leading_chars(trimmed, char_array)
         when "trailing"
-          string.gsub(/[#{char_class}]+$/, "")
+          trimmed = trim_trailing_chars(trimmed, char_array)
         else
-          string.gsub(/^[#{char_class}]+|[#{char_class}]+$/, "")
+          trimmed = trim_leading_chars(trimmed, char_array)
+          trimmed = trim_trailing_chars(trimmed, char_array)
         end
+
+        trimmed
+      end
+
+      def trim_leading_chars(string, char_array)
+        return string if string.empty?
+
+        index = 0
+        while index < string.length && char_array.include?(string[index])
+          index += 1
+        end
+
+        index > 0 ? string[index..-1] : string
+      end
+
+      def trim_trailing_chars(string, char_array)
+        return string if string.empty?
+
+        index = string.length - 1
+        while index >= 0 && char_array.include?(string[index])
+          index -= 1
+        end
+
+        index < string.length - 1 ? string[0..index] : string
       end
     end
 
@@ -232,25 +261,49 @@ module Piwenjianchuli
 
     class StrategyChain
       def initialize(strategies = [])
-        @strategies = strategies
+        @strategies = strategies.dup.freeze
       end
 
       def add(strategy)
-        @strategies << strategy
+        @strategies = @strategies.dup << strategy
+        @strategies.freeze
       end
 
       def apply(file_info, options = {})
-        current_info = file_info.dup
+        return deep_dup(file_info) if @strategies.empty?
+
+        original_path = file_info[:original] || file_info[:path]
+        current_path = file_info[:path]
 
         @strategies.each do |strategy|
-          result = strategy.apply(current_info, options)
-          current_info = {
-            path: File.join(result[:dirname].to_s, result[:new_name]),
-            original: current_info[:original] || current_info[:path]
+          current_file_info = {
+            path: current_path,
+            original: original_path
           }
+
+          result = strategy.apply(current_file_info, options)
+          current_path = File.join(result[:dirname].to_s, result[:new_name])
         end
 
-        current_info
+        {
+          path: current_path,
+          original: original_path
+        }
+      end
+
+      private
+
+      def deep_dup(obj)
+        case obj
+        when Hash
+          obj.transform_values { |v| deep_dup(v) }
+        when Array
+          obj.map { |v| deep_dup(v) }
+        when String, Numeric, Symbol, TrueClass, FalseClass, NilClass
+          obj.dup rescue obj
+        else
+          obj.dup
+        end
       end
     end
   end
